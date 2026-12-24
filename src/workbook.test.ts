@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { putTable, renderSheet } from './test-utils';
-import { _renderInterpolatedString, _renderCell } from './index';
+import { renderInterpolatedString as _renderInterpolatedString, renderCell as _renderCell } from './cells';
 
 const items = [{ name: 'A', price: 1 }, { name: 'B', price: 2 }, { name: 'C', price: 3 }];
 
@@ -61,6 +61,35 @@ describe('cell text', () => {
         const scopes = [{ day: new Date('2024-01-15'), at: new Date('2024-01-15T10:30:00Z') }];
         expect(_renderInterpolatedString('Date: {{day}}', scopes)).toBe('Date: 2024-01-15');
         expect(_renderInterpolatedString('At {{at}}', scopes)).toBe('At 2024-01-15 10:30:00');
+    });
+
+    it('writes dates as text into cells with the Text format', async () => {
+        const { ws } = await renderSheet((s) => {
+            s.getRow(1).values = ['{{day}}', '{{at}}', '{{n}}'];
+            for (const col of [1, 2, 3]) s.getCell(1, col).numFmt = '@';
+        }, { day: '2024-01-15', at: new Date('2024-01-15T10:30:00Z'), n: 5 });
+        expect([1, 2, 3].map((c) => ws.getCell(1, c).value)).toEqual(['2024-01-15', '2024-01-15 10:30:00', 5]);
+        expect(ws.getCell('A1').numFmt).toBe('@');
+    });
+
+    it('writes dates that Excel cannot store as text', async () => {
+        const { ws } = await renderSheet((s) => {
+            s.getRow(1).values = ['{{old}}', '{{oldText}}', '{{first}}'];
+        }, { old: new Date('1899-12-31'), oldText: '1850-06-01', first: '1900-01-01' });
+        expect([1, 2, 3].map((c) => ws.getCell(1, c).value)).toEqual(['1899-12-31', '1850-06-01', new Date('1900-01-01')]);
+    });
+
+    it('keeps ISO date text in links as it is', () => {
+        const link = { text: '{{at}}', hyperlink: 'https://example.com/?from={{at}}' };
+        expect(_renderCell(link, [{ at: '2024-01-15T10:30:00Z' }])).toEqual(
+            { text: '2024-01-15 10:30:00', hyperlink: 'https://example.com/?from=2024-01-15T10:30:00Z' }
+        );
+    });
+
+    it('writes ISO date text the same way', () => {
+        const scopes = [{ day: '2024-01-15', at: '2024-01-15T10:30:00.000Z', midnight: '2024-01-15T00:00:00Z', all: ['2024-01-15T00:00:00Z', 'x'] }];
+        expect(_renderInterpolatedString('{{day}}, {{at}}, {{midnight}}', scopes)).toBe('2024-01-15, 2024-01-15 10:30:00, 2024-01-15');
+        expect(_renderCell('{{all | join("; ")}}', scopes)).toBe('2024-01-15; x');
     });
 
     it('writes objects inside text as JSON, like a whole-cell placeholder does', () => {

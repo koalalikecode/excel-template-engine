@@ -1,8 +1,6 @@
 import ExcelJS from 'exceljs';
-import { get } from 'lodash-es';
 import {
     detectPlaceholder,
-    isNumericString,
     renderCell,
     renderFormula,
     resolve,
@@ -10,12 +8,13 @@ import {
     unwrapRichPlaceholder,
 } from './cells';
 import type { RenderContext } from './cells';
-import { ERROR_MESSAGES, PLACEHOLDER_REGEX } from './constants';
+import { ERROR_MESSAGES, INLINE_PLACEHOLDER } from './constants';
 import { SheetLayout, WorkbookLayout } from './layout';
 import type { FormulaPosition } from './layout';
 import { MAX_COL, MAX_ROW, columnNumberToLetter, formatArea, parseArea, translateFormula } from './refs';
 import type { Area } from './refs';
-import type { Placeholder, RenderOptions, TableBand, TableField, TableLayout } from './types';
+import type { FormulaType, Placeholder, RenderOptions, RichTextRun, TableBand, TableField, TableLayout } from './types';
+import { MAX_TEXT_LENGTH, cleanText, getPath, isNumericText, toText } from './values';
 
 // ============================================
 // 1. EXCELJS MODEL (the parts missing from its typings)
@@ -116,12 +115,15 @@ function readCell(worksheet: ExcelJS.Worksheet, cell: ExcelJS.Cell): TemplateCel
 
 function readRows(worksheet: ExcelJS.Worksheet): Map<number, TemplateRow> {
     const rows = new Map<number, TemplateRow>();
-    worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+    // eachRow() and eachCell() would create every blank row and cell in between.
+    for (let rowNumber = 1; rowNumber <= worksheet.rowCount; rowNumber++) {
+        const row = worksheet.findRow(rowNumber);
+        if (!row) continue;
         const cells = new Map<number, TemplateCell>();
-        row.eachCell({ includeEmpty: true }, (cell, col) => {
-            const hasStyle = Object.keys(cell.style ?? {}).length > 0;
-            if (cell.type !== ExcelJS.ValueType.Null || hasStyle || cell.note) cells.set(col, readCell(worksheet, cell));
-        });
+        for (let col = 1; col <= row.cellCount; col++) {
+            const cell = row.findCell(col);
+            if (cell) cells.set(col, readCell(worksheet, cell));
+        }
         rows.set(rowNumber, {
             height: row.height,
             hidden: !!row.hidden,
@@ -129,14 +131,14 @@ function readRows(worksheet: ExcelJS.Worksheet): Map<number, TemplateRow> {
             style: (row as unknown as { style: Partial<ExcelJS.Style> }).style,
             cells,
         });
-    });
+    }
     return rows;
 }
 
 const isBlank = (value: unknown) => value === null || value === undefined || value === '';
 
 /** Fields shown by the template cells of a table */
-function readFields(cells: Map<number, TemplateCell>, firstCol: number, lastCol: number): Pick<TableLayout, 'fields' | 'lastUsedCol'> {
+function readFields(cells: Map<number, TemplateCell>, firstCol: number, lastCol: number): Pick<TableLayout, 'fields' | 'shownFields' | 'lastUsedCol'> {
     const found: TableField[] = [];
     let lastUsedCol = 0;
 
@@ -148,9 +150,9 @@ function readFields(cells: Map<number, TemplateCell>, firstCol: number, lastCol:
         const whole = detectPlaceholder(value);
         const placeholders = whole
             ? [whole]
-            : (value.match(PLACEHOLDER_REGEX.INLINE) ?? []).map((text) => detectPlaceholder(text));
+            : (value.match(INLINE_PLACEHOLDER) ?? []).map((text) => detectPlaceholder(text));
         for (const placeholder of placeholders) {
-            if (placeholder?.type === 'value' && !/^[@#]/.test(placeholder.path)) {
+            if (placeholder?.type === 'value' && !placeholder.path.startsWith('@')) {
                 found.push({ path: placeholder.path, col, pure: !!whole });
             }
         }
@@ -164,7 +166,7 @@ function readFields(cells: Map<number, TemplateCell>, firstCol: number, lastCol:
         const name = field.path.split('.').pop()!;
         if (!fields.has(name)) fields.set(name, field);
     }
-    return { fields, lastUsedCol };
+    return { fields, shownFields: found, lastUsedCol };
 }
 
 /** Find the tables of a sheet and compute the position of every row */
@@ -242,60 +244,58 @@ function pickTable(candidates: TableLayout[], row: number, col: number, own?: Ta
     return closest.find((table) => col >= table.firstCol && col <= table.lastCol) ?? closest[0];
 }
 
-function renderFormulaCell(
+/** What a {{#formula}} adds up: a column of a table, or a value that is already known */
+type FormulaTarget = { table: TableLayout; column: number; field?: TableField } | { value: unknown };
+
+function findFormulaTarget(
     placeholder: Placeholder,
     layout: SheetLayout,
     position: { row: number; col: number },
     data: unknown,
-    options: RenderOptions,
     current?: CurrentItem
-): unknown {
+): FormulaTarget {
     const type = placeholder.formulaType!;
     const target = placeholder.path.replace(/^@root\./, '');
     const usesRoot = target !== placeholder.path;
     const pick = (tables: TableLayout[]) => pickTable(tables, position.row, position.col, current?.table);
-
-    const total = (table: TableLayout, field: TableField | undefined, column: number): unknown => {
-        if (table.items.length === 0) return 0;
-        // Text cells do not add up in Excel, so the total comes from the data instead.
-        const isText = field && (!field.pure
-            || (!options.autoParseNumbers && table.items.some((item) => isNumericString(get(item, field.path)))));
-        if (isText) return renderFormula(type, undefined, field.path, 'items', null, table);
-        const { startRow, endRow, path } = table;
-        return renderFormula(type, columnNumberToLetter(column), undefined, undefined,
-            { startRow, endRow, path, fieldColumnMap: new Map() }, data);
-    };
-    const unknownField = (name: string) => `#ERROR: ${ERROR_MESSAGES.FIELD_NOT_FOUND(name)}`;
+    const fromItems = (items: unknown[], field: string) => ({
+        value: renderFormula(type, undefined, field, 'items', null, { items }),
+    });
+    const unknownField = (name: string) => ({ value: `#ERROR: ${ERROR_MESSAGES.FIELD_NOT_FOUND(name)}` });
 
     if (target.includes('.')) {
         // An array inside the current item
         if (current && !usesRoot) {
             const nested = splitArrayPath(target, (path) => {
-                const items = get(current.item, path);
-                return Array.isArray(items) ? { items } : undefined;
+                const items = getPath(current.item, path);
+                return Array.isArray(items) ? items : undefined;
             });
-            if (nested) return renderFormula(type, undefined, nested.fieldName, 'items', null, nested.found);
+            if (nested) return fromItems(nested.found, nested.fieldName);
         }
 
         // A table of this sheet
         const match = splitArrayPath(target, (path) => pick(layout.tables.filter((table) => table.path === path)));
         if (match) {
-            const field = match.found.fields.get(match.fieldName);
-            if (field) return total(match.found, field, field.col);
-            return match.found.items.length === 0 ? 0 : unknownField(match.fieldName);
+            const { found: table, fieldName } = match;
+            const field = table.fields.get(fieldName);
+            if (field) return { table, field, column: field.col };
+            const isKnown = table.items.length === 0 || table.items.some((item) => getPath(item, fieldName) !== undefined);
+            return isKnown ? fromItems(table.items, fieldName) : unknownField(fieldName);
         }
         const nestedField = layout.tables.filter((table) => table.fields.has(target));
         if (nestedField.length > 0) {
             const table = pick(nestedField)!;
             const field = table.fields.get(target)!;
-            return total(table, field, field.col);
+            return { table, field, column: field.col };
         }
 
         // Not shown as a table: calculate from the data
         const scope = current && !usesRoot ? current.item : data;
-        const array = splitArrayPath(target, (path) => (Array.isArray(get(scope, path)) ? path : undefined));
-        return renderFormula(type, undefined, array?.fieldName ?? placeholder.fieldName,
-            array?.found ?? placeholder.arrayPath, null, scope);
+        const array = splitArrayPath(target, (path) => (Array.isArray(getPath(scope, path)) ? path : undefined));
+        return {
+            value: renderFormula(type, undefined, array?.fieldName ?? placeholder.fieldName,
+                array?.found ?? placeholder.arrayPath, null, scope),
+        };
     }
 
     const name = placeholder.fieldName ?? placeholder.column!;
@@ -303,7 +303,7 @@ function renderFormulaCell(
     if (withField.length > 0) {
         const table = pick(withField)!;
         const field = table.fields.get(name)!;
-        return total(table, field, field.col);
+        return { table, field, column: field.col };
     }
 
     if (placeholder.column) {
@@ -311,17 +311,75 @@ function renderFormulaCell(
         const withColumn = layout.tables.filter((table) => column >= table.firstCol && column <= table.lastUsedCol);
         if (withColumn.length > 0) {
             const table = pick(withColumn)!;
-            const field = [...table.fields.values()].find((f) => f.col === column && f.pure);
-            return total(table, field, column);
+            const shown = table.shownFields.filter((field) => field.col === column);
+            if (shown.length <= 1) return { table, column, field: shown[0] };
+            return { value: `#ERROR: ${ERROR_MESSAGES.TEXT_COLUMN(placeholder.column)}` };
         }
     }
 
-    return layout.tables.length > 0 ? unknownField(name) : `#ERROR: ${ERROR_MESSAGES.NO_TABLE_OR_PATH}`;
+    return layout.tables.length > 0 ? unknownField(name) : { value: `#ERROR: ${ERROR_MESSAGES.NO_TABLE_OR_PATH}` };
+}
+
+/** Render a {{#formula}} as an Excel formula, or as a number inside text and where Excel could not add up the cells */
+function renderFormulaTarget(
+    type: FormulaType,
+    target: FormulaTarget,
+    insideText: boolean,
+    options: RenderOptions
+): unknown {
+    if ('value' in target) return target.value;
+    const { table, column, field } = target;
+    if (table.items.length === 0) return 0;
+
+    const letter = columnNumberToLetter(column);
+    // Text cells do not add up in Excel, so the total comes from the data instead.
+    const holdsText = field && (!field.pure
+        || (!options.autoParseNumbers && table.items.some((item) => isNumericText(getPath(item, field.path)))));
+    if (field && (insideText || holdsText)) return renderFormula(type, undefined, field.path, 'items', null, table);
+    if (insideText) return `#ERROR: ${ERROR_MESSAGES.CALCULATED_COLUMN(letter)}`;
+
+    const { startRow, endRow, path } = table;
+    return renderFormula(type, letter, undefined, undefined, { startRow, endRow, path, fieldColumnMap: new Map() }, null);
 }
 
 // ============================================
 // 4. WRITING THE OUTPUT
 // ============================================
+
+const dateStyles = new WeakMap<object, Partial<ExcelJS.Style>>();
+
+/**
+ * Style for a date in a cell without a number format. ExcelJS picks one default format per style object,
+ * by the first value that uses it, so numbers that share the style would show as dates or the other way round.
+ */
+function dateStyle(style: Partial<ExcelJS.Style>): Partial<ExcelJS.Style> {
+    if (style.numFmt) return style;
+    if (!dateStyles.has(style)) dateStyles.set(style, { ...style, numFmt: 'mm-dd-yy' });
+    return dateStyles.get(style)!;
+}
+
+const FIRST_DATE = Date.UTC(1900, 0, 1);
+
+/** Make a rendered value safe to store */
+function toCellValue(rendered: unknown): unknown {
+    // A truly blank cell, unlike empty text, counts as 0 in formulas such as B2*C2.
+    if (typeof rendered === 'string') return cleanText(rendered) || null;
+    if (!rendered || typeof rendered !== 'object') return rendered;
+    // Excel has no dates before 1900 and shows ##### for them.
+    if (rendered instanceof Date) return rendered.getTime() < FIRST_DATE ? toText(rendered) : rendered;
+
+    if ('richText' in rendered) {
+        let room = MAX_TEXT_LENGTH;
+        const richText = (rendered.richText as RichTextRun[]).map((run) => {
+            const text = cleanText(run.text, room);
+            room -= text.length;
+            return { ...run, text };
+        });
+        return { ...rendered, richText };
+    }
+    if ('hyperlink' in rendered) return { ...rendered, text: toCellValue((rendered as unknown as { text: unknown }).text) };
+    return rendered;
+}
 
 function writeRows(
     worksheet: ExcelJS.Worksheet,
@@ -343,16 +401,16 @@ function writeRows(
                 : { formula: mapped };
         }
 
+        const calculate = (formula: Placeholder, insideText: boolean) => {
+            const target = findFormulaTarget(formula, layout, { row: position.templateRow, col }, data, current);
+            return renderFormulaTarget(formula.formulaType!, target, insideText, options);
+        };
         const placeholder = detectPlaceholder(value);
-        if (placeholder?.type === 'formula') {
-            return renderFormulaCell(placeholder, layout, { row: position.templateRow, col }, data, options, current);
-        }
+        if (placeholder?.type === 'formula') return calculate(placeholder, false);
         if (placeholder?.type === 'table') return `#ERROR: ${ERROR_MESSAGES.TABLE_INSIDE_TABLE(placeholder.path)}`;
 
-        const context: RenderContext = { ...options, root: data };
-        const rendered = renderCell(value, [current ? current.item : data], context);
-        // A truly blank cell, unlike empty text, counts as 0 in formulas such as B2*C2.
-        return rendered === '' ? null : rendered;
+        const context: RenderContext = { ...options, root: data, formula: (formula) => calculate(formula, true) };
+        return toCellValue(renderCell(value, [current ? current.item : data], context));
     };
 
     const writeRow = (
@@ -361,7 +419,11 @@ function writeRows(
         hidden: boolean,
         cellAt: (col: number) => { cell: TemplateCell; value: unknown } | null
     ) => {
-        if (outputRow > MAX_ROW) throw new Error(`Sheet "${worksheet.name}" would exceed ${MAX_ROW} rows`);
+        if (outputRow > MAX_ROW) {
+            // Formatted but blank rows at the end of a sheet may fall off, as when rows are inserted in Excel.
+            if ([...source.cells.values()].every((cell) => isBlank(cell.value))) return;
+            throw new Error(`Sheet "${worksheet.name}" would exceed ${MAX_ROW} rows`);
+        }
         const row = worksheet.getRow(outputRow);
         if (source.height) row.height = source.height;
         row.hidden = hidden;
@@ -372,8 +434,11 @@ function writeRows(
             const content = cellAt(col);
             if (!content) continue;
             const cell = row.getCell(col);
-            cell.style = content.cell.style;
-            if (!isBlank(content.value)) cell.value = content.value as ExcelJS.CellValue;
+            const { style } = content.cell;
+            // With the Text format, Excel shows a date as its serial number.
+            const value = content.value instanceof Date && style.numFmt === '@' ? toText(content.value) : content.value;
+            cell.style = value instanceof Date ? dateStyle(style) : style;
+            if (!isBlank(value)) cell.value = value as ExcelJS.CellValue;
             if (content.cell.note) cell.note = content.cell.note;
         }
         // ExcelJS does not write rows without cells or height, which would unhide this one.

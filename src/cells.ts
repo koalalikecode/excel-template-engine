@@ -1,6 +1,6 @@
-import { get, isPlainObject } from 'lodash-es';
-import { ERROR_MESSAGES, PLACEHOLDER_REGEX } from './constants';
+import { ERROR_MESSAGES, FORMULA_TYPES, INLINE_PLACEHOLDER, MAX_PLACEHOLDER_LENGTH } from './constants';
 import type { FormulaType, Placeholder, RenderOptions, RichTextRun, TableRenderInfo } from './types';
+import { cleanText, getPath, parseIsoDate, parseNumber, roundNoise, simplify, stringify, toNumber, toText } from './values';
 
 // ============================================
 // 1. PATH RESOLUTION & SCOPE
@@ -13,10 +13,10 @@ const ROOT_PREFIX = '@root.';
  * "@root.path" always reads the root data, which is the last scope unless given.
  */
 export function resolve(path: string, scopes: unknown[] = [], root: unknown = scopes[scopes.length - 1]): unknown {
-    if (path.startsWith(ROOT_PREFIX)) return get(root, path.slice(ROOT_PREFIX.length)) ?? '';
+    if (path.startsWith(ROOT_PREFIX)) return getPath(root, path.slice(ROOT_PREFIX.length)) ?? '';
 
     for (const scope of scopes) {
-        const value = get(scope, path);
+        const value = getPath(scope, path);
         if (value !== undefined) return value ?? '';
     }
     return '';
@@ -25,6 +25,8 @@ export function resolve(path: string, scopes: unknown[] = [], root: unknown = sc
 /** Data available to a cell. `root` differs from the scopes only inside a table row. */
 export interface RenderContext extends RenderOptions {
     root?: unknown;
+    /** Calculates a {{#formula}} inside text. Without it only "array.field" paths work. */
+    formula?: (placeholder: Placeholder) => unknown;
 }
 
 const rootOf = (scopes: unknown[], context: RenderContext) =>
@@ -49,6 +51,39 @@ export function splitArrayPath<T>(
 // 2. PLACEHOLDER DETECTION
 // ============================================
 
+const FORMULA_TARGET = /^(?:@root\.)?[\p{L}_][\p{L}\p{N}_.[\]"'-]*$/u;
+const COLUMN_LETTER = /^[A-Z]{1,3}$/i;
+
+const invalid = (message: string): Placeholder => ({ type: 'invalid', path: message });
+
+/** {{#formula TYPE column/path}} */
+function parseFormula(args: string[]): Placeholder {
+    const [type, target] = args;
+    const formulaType = FORMULA_TYPES.find((name) => name === type?.toUpperCase());
+    if (args.length === 2 && !formulaType) return invalid(ERROR_MESSAGES.UNKNOWN_FORMULA_TYPE(type));
+    if (args.length !== 2 || !formulaType || !FORMULA_TARGET.test(target)) {
+        return invalid(ERROR_MESSAGES.INVALID_FORMULA(args.join(' ')));
+    }
+
+    if (COLUMN_LETTER.test(target)) {
+        const column = target.toUpperCase();
+        const placeholder: Placeholder = { type: 'formula', path: '', formulaType, column };
+        // "qty" may be a field as well as a column: the table decides.
+        if (target !== column) placeholder.fieldName = target;
+        return placeholder;
+    }
+
+    const lastDotIndex = target.lastIndexOf('.');
+    return {
+        type: 'formula',
+        path: target,
+        formulaType,
+        column: undefined,
+        arrayPath: lastDotIndex > 0 ? target.substring(0, lastDotIndex) : '',
+        fieldName: lastDotIndex > 0 ? target.substring(lastDotIndex + 1) : target,
+    };
+}
+
 /**
  * Detect and parse placeholder syntax in a cell value
  */
@@ -56,46 +91,33 @@ export function detectPlaceholder(cellValue: unknown): Placeholder | null {
     if (typeof cellValue !== 'string') return null;
 
     const trimmed = cellValue.trim();
-    if (!trimmed.startsWith('{{')) return null;
+    if (!trimmed.startsWith('{{') || !trimmed.endsWith('}}')) return null;
+    if (trimmed.length < 5 || trimmed.length > MAX_PLACEHOLDER_LENGTH) return null;
+    const content = trimmed.slice(2, -2);
+    if (content.includes('{{') || content.includes('}}')) return null;
+    const expression = content.trim();
 
-    // Table anchor: {{#table path}}
-    const tableMatch = trimmed.match(PLACEHOLDER_REGEX.TABLE);
-    if (tableMatch) return { type: 'table', path: tableMatch[1].trim() };
-
-    // Formula: {{#formula TYPE path}}
-    const formulaMatch = trimmed.match(PLACEHOLDER_REGEX.FORMULA);
-    if (formulaMatch) {
-        const formulaType = formulaMatch[1].toUpperCase() as FormulaType;
-        const target = formulaMatch[2];
-
-        if (PLACEHOLDER_REGEX.COLUMN_LETTER.test(target)) {
-            const column = target.toUpperCase();
-            const placeholder: Placeholder = { type: 'formula', path: '', formulaType, column };
-            // "qty" may be a field as well as a column: the table decides.
-            if (target !== column) placeholder.fieldName = target;
-            return placeholder;
-        }
-
-        const lastDotIndex = target.lastIndexOf('.');
-        return {
-            type: 'formula',
-            path: target,
-            formulaType,
-            column: undefined,
-            arrayPath: lastDotIndex > 0 ? target.substring(0, lastDotIndex) : '',
-            fieldName: lastDotIndex > 0 ? target.substring(lastDotIndex + 1) : target,
-        };
+    // Table anchor {{#table path}} and formula {{#formula TYPE path}}
+    if (expression.startsWith('#')) {
+        const [directive, ...args] = expression.split(/\s+/);
+        if (directive === '#formula') return parseFormula(args);
+        if (directive !== '#table') return invalid(ERROR_MESSAGES.UNKNOWN_DIRECTIVE(directive));
+        const path = args.join(' ');
+        return path ? { type: 'table', path } : invalid(ERROR_MESSAGES.MISSING_TABLE_PATH);
     }
 
     // Join array: {{path | join(", ")}}
-    const joinMatch = trimmed.match(PLACEHOLDER_REGEX.JOIN);
-    if (joinMatch) return { type: 'join', path: joinMatch[1], separator: joinMatch[3] };
+    const pipe = expression.indexOf('|');
+    if (pipe > 0) {
+        const filter = expression.slice(pipe + 1).trim();
+        const join = /^join\(\s*(["'])(.*)\1\s*\)$/s.exec(filter);
+        if (join) return { type: 'join', path: expression.slice(0, pipe).trim(), separator: join[2] };
+        const name = /^(\w+)\s*\(/.exec(filter)?.[1];
+        if (name) return invalid(ERROR_MESSAGES.UNKNOWN_FILTER(name));
+    }
 
     // Simple value: {{path}}
-    const valueMatch = trimmed.match(PLACEHOLDER_REGEX.VALUE);
-    if (valueMatch) return { type: 'value', path: valueMatch[1].trim() };
-
-    return null;
+    return /[{}]/.test(expression) ? null : { type: 'value', path: expression };
 }
 
 // ============================================
@@ -106,59 +128,27 @@ export function detectPlaceholder(cellValue: unknown): Placeholder | null {
  * Render a value placeholder - preserves type for Excel
  */
 export function renderValue(path: string, scopes: unknown[], context: RenderContext = {}): unknown {
-    const value = resolve(path, scopes, rootOf(scopes, context));
+    const value = simplify(resolve(path, scopes, rootOf(scopes, context)));
 
-    if (value instanceof Date || typeof value === 'number' || typeof value === 'boolean') return value;
-    if (typeof value !== 'string') return JSON.stringify(value);
-
-    const trimmed = value.trim();
-    if (trimmed === '') return value;
-
-    // Auto-parse numeric strings only when explicitly enabled
-    if (context.autoParseNumbers && !isNaN(Number(trimmed))) return Number(trimmed);
-
-    // Only auto-parse strict ISO date strings (e.g. "2024-01-15", "2024-01-15T10:30:00Z")
-    if (/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
-        const timestamp = Date.parse(trimmed);
-        if (!isNaN(timestamp)) return new Date(timestamp);
+    if (typeof value === 'string') {
+        // Auto-parse numeric strings only when explicitly enabled
+        const number = context.autoParseNumbers ? parseNumber(value) : NaN;
+        return isNaN(number) ? parseIsoDate(value.trim()) ?? value : number;
     }
-
-    return value;
-}
-
-/** Text of a value inside a longer string */
-function toText(value: unknown): string {
-    if (value === null || value === undefined) return '';
-    if (value instanceof Date) {
-        if (isNaN(value.getTime())) return '';
-        // Excel cells have no time zone and ExcelJS writes them in UTC, so text uses UTC as well.
-        const [day, time] = value.toISOString().split(/[T.]/);
-        return time === '00:00:00' ? day : `${day} ${time}`;
-    }
-    return typeof value === 'object' ? JSON.stringify(value) : String(value);
-}
-
-/** Number held by a value; numeric strings count, anything else is NaN */
-function toNumber(value: unknown): number {
-    if (typeof value === 'number') return value;
-    return isNumericString(value) ? Number(value) : NaN;
-}
-
-export function isNumericString(value: unknown): boolean {
-    return typeof value === 'string' && value.trim() !== '' && !isNaN(Number(value));
+    return typeof value === 'object' && !(value instanceof Date) ? stringify(value) : value;
 }
 
 /** Aggregate one field of an array. Returns undefined for an unknown formula type. */
 function aggregate(formulaType: string, items: unknown, fieldName: string): number | undefined {
     const values = Array.isArray(items)
-        ? items.map((item) => toNumber(get(item, fieldName))).filter((v) => !isNaN(v))
+        ? items.map((item) => toNumber(getPath(item, fieldName))).filter((v) => !isNaN(v))
         : [];
     const sum = () => values.reduce((total, value) => total + value, 0);
     if (values.length === 0) return 0;
 
     switch (formulaType.toUpperCase()) {
-        case 'SUM': return sum();
-        case 'AVERAGE': return sum() / values.length;
+        case 'SUM': return roundNoise(sum());
+        case 'AVERAGE': return roundNoise(sum() / values.length);
         case 'COUNT': return values.length;
         case 'MIN': return values.reduce((a, b) => Math.min(a, b));
         case 'MAX': return values.reduce((a, b) => Math.max(a, b));
@@ -188,7 +178,7 @@ export function renderFormula(
 
     if (!arrayPath || !fieldName) return `#ERROR: ${ERROR_MESSAGES.NO_TABLE_OR_PATH}`;
 
-    return aggregate(formulaType, get(data, arrayPath), fieldName)
+    return aggregate(formulaType, getPath(data, arrayPath), fieldName)
         ?? `#ERROR: ${ERROR_MESSAGES.UNKNOWN_FORMULA_TYPE(formulaType)}`;
 }
 
@@ -225,12 +215,13 @@ export function resolveArrayField(
  */
 export function renderJoin(path: string, separator: string, scopes: unknown[], context: RenderContext = {}): string {
     const join = (values: unknown[]) => values
-        .map((value) => (isPlainObject(value) ? '' : toText(value)))
+        .map(simplify)
+        .map((value) => (typeof value === 'object' && !(value instanceof Date) && !Array.isArray(value) ? '' : toText(value)))
         .filter((text) => text !== '')
         .join(separator);
 
     const property = resolveArrayField(path, scopes, context);
-    if (property) return join(property.items.map((item) => get(item, property.fieldName)));
+    if (property) return join(property.items.map((item) => getPath(item, property.fieldName)));
 
     const items = resolve(path, scopes, rootOf(scopes, context));
     return Array.isArray(items) ? join(items) : '';
@@ -243,6 +234,7 @@ function renderExpression(fullMatch: string, scopes: unknown[], context: RenderC
         case 'join':
             return renderJoin(placeholder.path, placeholder.separator!, scopes, context);
         case 'formula': {
+            if (context.formula) return toText(context.formula(placeholder));
             const target = placeholder.path || placeholder.fieldName || placeholder.column!;
             if (!target.includes('.')) return `#ERROR: Invalid formula path: ${target}`;
             const isArray = (path: string) => Array.isArray(resolve(path, scopes, rootOf(scopes, context)));
@@ -253,8 +245,12 @@ function renderExpression(fullMatch: string, scopes: unknown[], context: RenderC
         }
         case 'value':
             return toText(resolve(placeholder.path, scopes, rootOf(scopes, context)));
-        default:
+        case 'invalid':
+            return `#ERROR: ${placeholder.path}`;
+        case 'table':
             return '';
+        default:
+            return fullMatch;
     }
 }
 
@@ -263,7 +259,7 @@ function renderExpression(fullMatch: string, scopes: unknown[], context: RenderC
  * Supports: {{value}}, {{path | join("sep")}}, {{#formula TYPE path}}
  */
 export function renderInterpolatedString(template: string, scopes: unknown[], context: RenderContext = {}): string {
-    return template.replace(PLACEHOLDER_REGEX.INLINE, (match) => renderExpression(match, scopes, context));
+    return template.replace(INLINE_PLACEHOLDER, (match) => renderExpression(match, scopes, context));
 }
 
 // ============================================
@@ -294,7 +290,7 @@ function renderRichText(value: { richText: RichTextRun[] }, scopes: unknown[], c
     };
 
     let pos = 0;
-    for (const match of text.matchAll(PLACEHOLDER_REGEX.INLINE)) {
+    for (const match of text.matchAll(INLINE_PLACEHOLDER)) {
         copy(pos, match.index!);
         runs[runAt[match.index!]].text += renderExpression(match[0], scopes, context);
         pos = match.index! + match[0].length;
@@ -304,14 +300,43 @@ function renderRichText(value: { richText: RichTextRun[] }, scopes: unknown[], c
     return { richText: runs.filter((run) => run.text !== '') };
 }
 
-/** Render a link target. Excel stores braces percent-encoded. */
+/** Schemes that a link taken from the data may have */
+const SAFE_SCHEME = /^(?:https?|mailto|tel|sms|ftp):/i;
+/** Excel does not open files with longer links */
+const MAX_LINK_LENGTH = 2079;
+
+/**
+ * Render a link target, or '' when it must not become a link: data may not add links that run a script
+ * or open a local file or a network share. The author of the template may.
+ */
 function renderHyperlink(target: string, scopes: unknown[], context: RenderContext): string {
-    const template = target.replace(/%7B%7B(.+?)%7D%7D/gi, (_match, path) => `{{${decodeURIComponent(path)}}}`);
-    return template.replace(PLACEHOLDER_REGEX.INLINE, (match, _path, offset) => {
-        const text = renderExpression(match, scopes, context);
+    // Excel stores braces percent-encoded.
+    const template = target.replace(/%7B%7B((?:(?!%7B%7B|%7D%7D).)+)%7D%7D/gi, (encoded, path) => {
+        try {
+            return `{{${decodeURIComponent(path)}}}`;
+        } catch {
+            return encoded;
+        }
+    });
+
+    let startsWithData = false;
+    const link = template.replace(INLINE_PLACEHOLDER, (match, _path, offset) => {
+        const placeholder = detectPlaceholder(match);
+        const value = placeholder?.type === 'value' && simplify(resolve(placeholder.path, scopes, rootOf(scopes, context)));
+        // Text goes into a link as it is: other than in a cell, a date must keep its ISO form.
+        const text = cleanText(typeof value === 'string' ? value : renderExpression(match, scopes, context));
         // A placeholder at the start holds (the base of) a URL and must stay as it is.
+        if (offset === 0) startsWithData = true;
         return offset === 0 ? text : encodeURI(text);
     });
+
+    if (startsWithData) {
+        // Programs that open the link ignore white space and control characters.
+        const compact = link.replace(/[\u0000-\u0020\u007f-\u00a0]/g, '');
+        const hasScheme = /^[^/?#]*:/.test(compact);
+        if ((hasScheme && !SAFE_SCHEME.test(compact)) || /^[\\/]{2}/.test(compact)) return '';
+    }
+    return link.length > MAX_LINK_LENGTH ? '' : link;
 }
 
 /**
@@ -338,6 +363,8 @@ export function renderCell(cellValue: unknown, scopes: unknown[], context: Rende
                 return renderJoin(placeholder.path, placeholder.separator!, scopes, context);
             case 'table':
                 return cellValue;
+            case 'invalid':
+                return `#ERROR: ${placeholder.path}`;
             default:
                 return cellValue.includes('{{') ? renderInterpolatedString(cellValue, scopes, context) : cellValue;
         }
@@ -351,7 +378,8 @@ export function renderCell(cellValue: unknown, scopes: unknown[], context: Rende
             ? renderRichText(link.text, scopes, context)
             : toText(renderInterpolatedString(String(link.text ?? ''), scopes, context));
         const hyperlink = renderHyperlink(link.hyperlink, scopes, context);
-        return hyperlink ? { ...link, text, hyperlink } : text;
+        // ExcelJS does not write a link without text.
+        return hyperlink ? { ...link, text: text || ' ', hyperlink } : text;
     }
 
     return cellValue;

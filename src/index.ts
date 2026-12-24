@@ -46,15 +46,3 @@ export async function renderExcelTemplateFromBuffer(
     const outputBuffer = await processWorkbook(template, data, options).xlsx.writeBuffer();
     return Buffer.from(outputBuffer);
 }
-
-// @internal - exported for testing only
-export {
-    resolve as _resolve,
-    detectPlaceholder as _detectPlaceholder,
-    renderValue as _renderValue,
-    renderFormula as _renderFormula,
-    renderJoin as _renderJoin,
-    renderInterpolatedString as _renderInterpolatedString,
-    renderCell as _renderCell,
-    calculateFormulaValue as _calculateFormulaValue,
-} from './cells';

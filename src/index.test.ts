@@ -1,15 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
-    _resolve,
-    _detectPlaceholder,
-    _renderValue,
-    _renderFormula,
-    _renderJoin,
-    _renderInterpolatedString,
-    _renderCell,
-    _calculateFormulaValue,
-    renderExcelTemplateFromBuffer,
-} from './index';
+    resolve as _resolve,
+    detectPlaceholder as _detectPlaceholder,
+    renderValue as _renderValue,
+    renderFormula as _renderFormula,
+    renderJoin as _renderJoin,
+    renderInterpolatedString as _renderInterpolatedString,
+    renderCell as _renderCell,
+    calculateFormulaValue as _calculateFormulaValue,
+} from './cells';
+import { renderExcelTemplateFromBuffer } from './index';
 import ExcelJS from 'exceljs';
 
 // ============================================

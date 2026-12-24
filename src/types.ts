@@ -5,9 +5,10 @@ import type ExcelJS from 'exceljs';
 // ============================================
 
 /**
- * Placeholder types supported by the engine
+ * Placeholder types supported by the engine. "invalid" is a mistake in the template; its path holds
+ * the error message.
  */
-export type PlaceholderType = 'value' | 'table' | 'join' | 'formula';
+export type PlaceholderType = 'value' | 'table' | 'join' | 'formula' | 'invalid';
 
 /**
  * Formula types supported
@@ -55,6 +56,8 @@ export interface TableLayout {
     lastUsedCol: number;
     /** Fields by full path and by last path segment */
     fields: Map<string, TableField>;
+    /** Every field shown, also when a column shows several or a field appears twice */
+    shownFields: TableField[];
     anchorRow: number;
     startRow: number;
     /** Below startRow when the table has no items */

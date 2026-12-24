@@ -4,6 +4,8 @@
 
 export const MAX_ROW = 1048576;
 export const MAX_COL = 16384;
+/** Excel does not open files with longer formulas */
+const MAX_FORMULA_LENGTH = 8192;
 
 /** One corner of a reference. `row` is 0 in whole-column refs (A:A), `col` is 0 in whole-row refs (1:1). */
 export interface CellRef {
@@ -80,6 +82,8 @@ export function formatCell(ref: CellRef): string {
  * off the sheet becomes #REF!, as in Excel.
  */
 export function mapFormulaRefs(formula: string, mapper: RefMapper): string {
+    if (formula.length > MAX_FORMULA_LENGTH) return formula;
+
     let out = '';
     let pos = 0;
     let previous = '';

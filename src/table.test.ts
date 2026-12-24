@@ -500,3 +500,102 @@ describe('sheet features around a table', () => {
         expect(b.tl.nativeRow).toBe(5 + shift);
     });
 });
+
+describe('number formats', () => {
+    it('dates look like dates and numbers like numbers when template cells share one style', async () => {
+        const style = { font: { bold: true } };
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', ['date', 'qty', 'date2', 'price']);
+            for (const col of ['A', 'B', 'C', 'D']) s.getCell(`${col}2`).style = style;
+            s.getCell('E2').value = '{{date}}';
+            s.getCell('E2').numFmt = 'dd/mm/yyyy';
+        }, { items: [{ date: '2024-01-15', qty: 2, date2: null, price: 100 }, { date: new Date('2024-01-16'), qty: 3, date2: '2024-01-17', price: 5 }] });
+        expect(ws.getCell('A1').value).toEqual(new Date('2024-01-15'));
+        expect(ws.getCell('A2').value).toEqual(new Date('2024-01-16'));
+        expect(ws.getCell('C2').value).toEqual(new Date('2024-01-17'));
+        expect(['B1', 'B2', 'D1', 'D2'].map((a) => [ws.getCell(a).value, ws.getCell(a).numFmt])).toEqual(
+            [[2, undefined], [3, undefined], [100, undefined], [5, undefined]]
+        );
+        expect(ws.getCell('A1').font?.bold).toBe(true);
+        expect(ws.getCell('E1').numFmt).toBe('dd/mm/yyyy');
+    });
+});
+
+describe('totals next to and inside the table', () => {
+    it('a native total on the kept anchor row or in a label covers the whole table', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('C1').value = { formula: 'SUM(C2:C2)' };
+            putTable(s, 5, 'items', ['price'], 2);
+            s.getCell('A5').value = { formula: 'SUM(B6:B6)' };
+            s.mergeCells('A5:A6');
+        }, { items });
+        expect(evaluate(ws, 'C1')).toBe(450);
+        expect(evaluate(ws, 'A7')).toBe(450);
+    });
+
+    it.each(['{{price}} VND', '{{price}}'])('a column letter totals the data when the cells are text: %s', async (cell) => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', ['name', 'price']);
+            s.getCell('C2').value = cell;
+            s.getCell('A4').value = 'Total';
+            s.getCell('B4').value = '{{#formula SUM B}}';
+            s.getCell('C4').value = '{{#formula SUM C}}';
+        }, { items: [{ name: 'A', price: '100' }, { name: 'B', price: '200' }] });
+        expect(['B', 'C'].map((c) => evaluate(ws, `${c}${rowOf(ws, 'Total')}`))).toEqual([300, 300]);
+    });
+
+    it('reports a total over text made of several fields', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', ['name']);
+            s.getCell('B2').value = '{{qty}} x {{price}}';
+            s.getCell('B4').value = '{{#formula SUM B}}';
+        }, { items });
+        expect(ws.getCell('B5').value).toBe('#ERROR: Column B holds text');
+    });
+
+    it('every formula syntax works inside text, without rounding noise', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', ['name', 'price']);
+            s.getCell('C2').value = { formula: 'B2*2' };
+            s.getCell('A4').value = 'Total: {{#formula SUM items.price}}';
+            s.getCell('A5').value = '{{#formula SUM price}} VND';
+            s.getCell('A6').value = '= {{#formula MAX B}}';
+            s.getCell('A7').value = '= {{#formula SUM C}}';
+            s.getCell('A8').value = '{{#formula SUM extra.v}}';
+            s.getCell('A9').value = '{{id}} {{x}}';
+        }, { items: [{ name: 'A', price: 10.1 }, { name: 'B', price: 20.2 }, { name: 'C', price: 30.3 }], extra: [{ v: 0.1 }, { v: 0.2 }], id: 9007199254740991, x: 0.1 + 0.2 });
+        expect([5, 6, 7, 8, 9, 10].map((r) => ws.getCell(`A${r}`).value)).toEqual([
+            'Total: 60.6', '60.6 VND', '= 30.3', '= #ERROR: Column C is calculated by Excel and cannot be used inside text', 0.3, '9007199254740991 0.3',
+        ]);
+    });
+
+    it('totals a field of the items that the table does not show', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', ['name']);
+            s.getCell('A4').value = '{{#formula SUM items.price}}';
+            s.getCell('A5').value = 'Total: {{#formula SUM items.price}}';
+            s.getCell('A6').value = '{{#formula SUM items.cost}}';
+        }, { items });
+        expect(['A5', 'A6', 'A7'].map((a) => ws.getCell(a).value)).toEqual(
+            [450, 'Total: 450', "#ERROR: Field 'cost' not found in table"]
+        );
+    });
+
+    it('a formula inside the text of a table row reads the current item', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'orders', ['id']);
+            s.getCell('B2').value = '{{#formula SUM lines.qty}} pcs of {{#formula SUM @root.orders.id}}';
+        }, { orders: [{ id: 1, lines: [{ qty: 2 }, { qty: 3 }] }, { id: 2, lines: [] }] });
+        expect([ws.getCell('B1').value, ws.getCell('B2').value]).toEqual(['5 pcs of 3', '0 pcs of 3']);
+    });
+
+    it('ranges down to the last row of the sheet stay valid', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('F1').value = { formula: 'SUM(C2:C1048576)+SUM(C$2:C$1048576)' };
+            s.getCell('A1048576').value = null;
+        }, { items });
+        expect(ws.getCell('F1').formula).toBe('SUM(C2:C1048576)+SUM(C$2:C$1048576)');
+    });
+});

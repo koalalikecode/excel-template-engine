@@ -66,7 +66,9 @@ export class SheetLayout {
         const area = parseArea(text);
         if (!area) return text;
         const mapped = this.area(area);
-        return mapped && formatArea(mapped);
+        if (!mapped) return null;
+        const isCell = !text.includes(':') && mapped.top === mapped.bottom;
+        return isCell ? formatArea(mapped).split(':')[0] : formatArea(mapped);
     }
 
     /** Output merges for a template merge. */
@@ -125,7 +127,9 @@ export class WorkbookLayout {
      *   row above the current item.
      */
     mapFormula(formula: string, position: FormulaPosition): string {
-        const ownBand = this.get(position.sheet)?.bandAt(position.templateRow);
+        const band = this.get(position.sheet)?.bandAt(position.templateRow);
+        // A label or a kept anchor row belongs to the table as a whole, not to an item.
+        const ownBand = band?.templateRow === position.templateRow ? band : undefined;
 
         const mapper: RefMapper = (ref) => {
             const { start, end } = ref;
@@ -139,7 +143,8 @@ export class WorkbookLayout {
                 const row = slides
                     ? position.outputRow + (cell.row - position.templateRow) || OFF_SHEET
                     : layout[edge](cell.row);
-                return { ...cell, row };
+                // Ranges down to the last row of the sheet stay there, as in Excel.
+                return { ...cell, row: edge === 'last' ? Math.min(row, MAX_ROW) : row };
             };
 
             if (end) {
@@ -167,7 +172,7 @@ export class WorkbookLayout {
             const end = ref.end ?? ref.start;
             if (ref.start.row === end.row && layout.isRemoved(ref.start.row)) removed = true;
             const first = { ...ref.start, row: layout.first(ref.start.row) };
-            const last = { ...end, row: layout.last(end.row) };
+            const last = { ...end, row: Math.min(layout.last(end.row), MAX_ROW) };
             return ref.end || last.row > first.row ? { start: first, end: last } : { start: first };
         });
         return removed ? null : mapped;
