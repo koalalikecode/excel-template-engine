@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -50,9 +53,9 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 16
 
-      - name: Load the package with Node.js 18
+      - name: Load the package with Node.js 16
         run: node scripts/check-package.cjs
 
   office:
