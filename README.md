@@ -13,8 +13,9 @@ A lightweight library for rendering Excel templates with dynamic data using must
 - 🔗 **Join Arrays** - Combine arrays into strings with `{{tags | join(", ")}}`
 - 📐 **Dynamic Formulas** - Generate Excel formulas like `=SUM(C5:C15)`
 - 🎨 **Rich Text Support** - Preserve text formatting and styles
-- 📄 **Auto Print Area** - Automatically adjusts print area when rows are added
-- ✨ **Style Preservation** - Keeps cell styles, borders, and merge cells
+- 🧮 **Native Formulas** - Formulas already in the template follow the rows that move
+- 📄 **Auto Print Area** - Extends the template's print area when rows are added
+- ✨ **Style Preservation** - Keeps cell styles, borders, merged cells, conditional formatting, validation, filters and Excel tables
 
 ## 📦 Installation
 
@@ -76,6 +77,7 @@ Fill a cell with a single value:
 - Numbers remain as Excel numbers
 - Dates are converted to Excel dates
 - ISO date strings (`2024-01-15`) are auto-parsed to dates
+- Numeric strings stay text unless [`autoParseNumbers`](#options) is on
 
 ### 2. String Interpolation
 
@@ -84,6 +86,8 @@ Combine text with multiple placeholders in a single cell:
 ```
 Hello {{customer.name}}, your order {{order.id}} is ready!
 ```
+
+Dates inside text are written as `2024-01-15` or `2024-01-15 10:30:00` (UTC, like date cells). Placeholders also work in rich text and in the text and address of hyperlinks.
 
 ### 3. Table Rendering
 
@@ -119,7 +123,36 @@ Expand an array into multiple rows. Requires **2 consecutive rows**:
 | 6 | Widget B | 3 | 200 |
 | 7 | Widget C | 2 | 150 |
 
-> **Note:** The anchor row (`{{#table ...}}`) and template row are hidden after rendering.
+The anchor row and the template row are replaced by the item rows, and everything below moves accordingly.
+
+- **Item fields only:** inside a table, `{{note}}` reads the item. If the item has no `note`, the cell is blank. Use `{{@root.note}}` to read the root data.
+- **Styles:** every item row gets the styles, row height, horizontal merges, notes and validation of the template row.
+- **Anchor row:** if other cells of the anchor row have content, that row is kept, without the anchor.
+- **Labels:** a cell merged over the anchor row and the template row spans the whole table.
+- **Empty arrays:** the table leaves one hidden blank row, so that formulas still have cells to refer to.
+
+#### Several tables
+
+Tables can be stacked, or placed side by side by putting their anchors on the same row. Put each anchor in the first column of its table:
+
+| Row | A | B | C | D | E |
+|-----|---|---|---|---|---|
+| 5 | `{{#table costs}}` | | | `{{#table staff}}` | |
+| 6 | `{{name}}` | `{{amount}}` | | `{{name}}` | `{{tax}}` |
+
+#### Native formulas
+
+Formulas in the template are rewritten for their new position, also on other sheets. With the template row on row 6:
+
+| Template formula | Where | Meaning |
+|------------------|-------|---------|
+| `=B6*C6` | template row | Line total of the current item |
+| `=SUM(D$6:D6)` | template row | Running total: `$` marks the whole table, a relative row the current item |
+| `=D6/SUM($D$6:$D$6)` | template row | Share of the total |
+| `=D5+C6` | template row | `D5` is on the anchor row and means the row above the current item |
+| `=SUM(D6:D6)` or `=SUM(D6)` | elsewhere | Total of all items |
+
+Results stored in the template are removed, because they are out of date once data is filled in. Excel and LibreOffice calculate them when the file is opened.
 
 ### 4. Join Arrays
 
@@ -150,7 +183,7 @@ Reference column directly:
 | `{{#formula MIN C}}` | `=MIN(C5:C7)` |
 | `{{#formula MAX C}}` | `=MAX(C5:C7)` |
 
-> Uses the **last rendered table** in the worksheet.
+> Uses the closest table above the formula that has this column, or the first one below.
 
 #### Option 2: Field Name Only
 
@@ -161,7 +194,7 @@ Reference by field name (auto-detects column from template row):
 {{#formula AVERAGE qty}}   → =AVERAGE(B5:B7)
 ```
 
-> Uses the **last rendered table** in the worksheet.
+> Uses the closest table above the formula that has this field, or the first one below. A field name wins over a column letter, so `{{#formula SUM qty}}` means the field `qty`.
 
 #### Option 3: Array.Field Path (for multiple tables)
 
@@ -181,6 +214,10 @@ If no matching table is found, the formula calculates the value directly from da
 ```
 {{#formula SUM orders.total}}  → 450 (number, not formula)
 ```
+
+The same happens when the cells of the field are text, such as `{{price}} VND` or numeric strings, because Excel does not add up text.
+
+Inside a table row, `{{#formula SUM lines.price}}` adds up the `lines` array of the current item.
 
 #### Complete Example
 
@@ -203,12 +240,13 @@ Or equivalently:
 | 5 | Widget A | 5 | 100 |
 | 6 | Widget B | 3 | 200 |
 | 7 | Widget C | 2 | 150 |
-| 8 | **Total** | | `=SUM(C5:C7)` |
+| 8 | | | |
+| 9 | **Total** | | `=SUM(C5:C7)` |
 
 
 ## 🔧 API Reference
 
-### `renderExcelTemplate(templatePath, data, outputPath)`
+### `renderExcelTemplate(templatePath, data, outputPath, options?)`
 
 Render a template file and save to disk.
 
@@ -219,6 +257,7 @@ Render a template file and save to disk.
 | `templatePath` | `string` | Path to the `.xlsx` template file |
 | `data` | `object` | Data object to fill the template |
 | `outputPath` | `string` | Path for the output `.xlsx` file |
+| `options` | `RenderOptions` | See [Options](#options) |
 
 **Returns:** `Promise<void>`
 
@@ -230,7 +269,7 @@ await renderExcelTemplate(
 );
 ```
 
-### `renderExcelTemplateFromBuffer(templateBuffer, data)`
+### `renderExcelTemplateFromBuffer(templateBuffer, data, options?)`
 
 Render from a buffer (useful for server-side applications).
 
@@ -240,6 +279,7 @@ Render from a buffer (useful for server-side applications).
 |------|------|-------------|
 | `templateBuffer` | `Buffer \| ArrayBuffer \| Uint8Array` | Template file as buffer |
 | `data` | `object` | Data object to fill the template |
+| `options` | `RenderOptions` | See [Options](#options) |
 
 **Returns:** `Promise<Buffer>`
 
@@ -253,6 +293,12 @@ const outputBuffer = await renderExcelTemplateFromBuffer(templateBuffer, data);
 // Send to client or save
 await fs.writeFile('./output.xlsx', outputBuffer);
 ```
+
+### Options
+
+| Name | Default | Description |
+|------|---------|-------------|
+| `autoParseNumbers` | `false` | Convert numeric strings to numbers (`"100"` → `100`). Strings with leading zeros lose them (`"001234"` → `1234`). |
 
 ## 📝 TypeScript Support
 
@@ -307,12 +353,18 @@ A complete Excel file with:
 | Limitation | Description |
 |------------|-------------|
 | `.xlsx` only | Does not support `.xls` (Excel 97-2003) |
-| Formula placement | Formulas referencing a table must be placed **below** that table in the template |
-| Single template row | Each table supports one template row (for multiple row patterns, use multiple tables) |
+| Single template row | Each table supports one template row (for multiple row patterns, use multiple tables). Tables cannot be nested |
+| Page breaks, charts, pivot tables | Lost, because [ExcelJS](https://github.com/exceljs/exceljs) does not read them |
 
 ## 🤝 Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
+
+```bash
+npm test              # unit, regression and random-layout tests
+npm run test:office   # renders the templates in fixtures/ and checks the totals LibreOffice calculates
+npm run test:package  # builds and loads the package with require() and import()
+```
 
 ## 📄 License
 
