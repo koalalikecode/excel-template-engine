@@ -5,9 +5,10 @@ import type ExcelJS from 'exceljs';
 // ============================================
 
 /**
- * Placeholder types supported by the engine
+ * Placeholder types supported by the engine. "invalid" is a mistake in the template; its path holds
+ * the error message.
  */
-export type PlaceholderType = 'value' | 'table' | 'join' | 'formula';
+export type PlaceholderType = 'value' | 'table' | 'join' | 'formula' | 'invalid';
 
 /**
  * Formula types supported
@@ -35,12 +36,45 @@ export interface Placeholder {
 // TABLE INTERFACES
 // ============================================
 
-/**
- * Table metadata found during scanning
- */
-export interface TableMetadata {
-    rowNumber: number;
+/** A field shown by a table */
+export interface TableField {
+    /** Path inside an item */
     path: string;
+    col: number;
+    /** The cell holds only this field, so its values keep their type */
+    pure: boolean;
+}
+
+/** One {{#table}} with its position in the output */
+export interface TableLayout {
+    path: string;
+    items: unknown[];
+    /** Columns that belong to the table: up to the next anchor on the same row */
+    firstCol: number;
+    lastCol: number;
+    /** Last column with content in the template row */
+    lastUsedCol: number;
+    /** Fields by full path and by last path segment */
+    fields: Map<string, TableField>;
+    /** Every field shown, also when a column shows several or a field appears twice */
+    shownFields: TableField[];
+    anchorRow: number;
+    startRow: number;
+    /** Below startRow when the table has no items */
+    endRow: number;
+}
+
+/** An anchor row and its template row, with the rows that replace them */
+export interface TableBand {
+    anchorRow: number;
+    templateRow: number;
+    /** Set when the anchor row holds other content and is therefore kept */
+    anchorOutputRow?: number;
+    firstRow: number;
+    /** Same as firstRow for an empty band, which leaves one hidden row for formulas to refer to */
+    lastRow: number;
+    isEmpty: boolean;
+    tables: TableLayout[];
 }
 
 /**
@@ -53,53 +87,18 @@ export interface TableRenderInfo {
     fieldColumnMap: Map<string, string>;
 }
 
-/**
- * Table render result
- */
-export interface TableRenderResult {
-    tableInfo: TableRenderInfo | null;
-    rowsToHide: number[];
-}
-
 // ============================================
 // CELL INTERFACES
 // ============================================
 
-/**
- * Cell template structure for cloning rows
- */
-export interface CellTemplate {
-    value: ExcelJS.CellValue;
-    style: Partial<ExcelJS.Style>;
-    numFmt?: string;
-    type?: ExcelJS.ValueType;
-    isMerged?: boolean;
-    mergeInfo?: { startCol: number; endCol: number };
-}
-
-/**
- * Merge pattern for row templates
- */
-export interface MergePattern {
-    startCol: number;
-    endCol: number;
-    spanCols: number;
+export interface RichTextRun {
+    text: string;
+    font?: Partial<ExcelJS.Font>;
 }
 
 // ============================================
-// UTILITY INTERFACES
+// OPTIONS
 // ============================================
-
-/**
- * Print area tracking
- */
-export interface PrintAreaInfo {
-    startRow: number;
-    endRow: number;
-    startCol: string;
-    endCol: string;
-    originalEndRow: number;
-}
 
 /**
  * Options for rendering Excel templates

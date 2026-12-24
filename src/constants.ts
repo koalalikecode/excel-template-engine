@@ -4,28 +4,11 @@ import type { FormulaType } from './types';
 // REGEX PATTERNS
 // ============================================
 
-/**
- * Regex patterns for placeholder detection
- */
-export const PLACEHOLDER_REGEX = {
-    /** Table anchor: {{#table path}} */
-    TABLE: /^\{\{#table\s+(.+?)\}\}$/,
+/** Placeholder inside a text: {{...}} */
+export const INLINE_PLACEHOLDER = /\{\{((?:(?!\{\{|\}\}).)+)\}\}/gs;
 
-    /** Formula: {{#formula TYPE column/path}} */
-    FORMULA: /^\{\{#formula\s+(SUM|AVERAGE|COUNT|MIN|MAX)\s+([A-Za-z_][\w.]*)\}\}$/i,
-
-    /** Join array: {{path | join("separator")}} */
-    JOIN: /^\{\{(.+?)\s*\|\s*join\(["'](.+?)["']\)\}\}$/,
-
-    /** Simple value: {{path}} */
-    VALUE: /^\{\{([^}]+)\}\}$/,
-
-    /** Inline placeholder for interpolation */
-    INLINE: /\{\{\s*([^}]+?)\s*\}\}/g,
-
-    /** Column letter validation (A-ZZZ) */
-    COLUMN_LETTER: /^[A-Z]+$/i,
-} as const;
+/** Longer expressions are not placeholders. Keeps the cost of a hostile template low. */
+export const MAX_PLACEHOLDER_LENGTH = 1000;
 
 // ============================================
 // FORMULA CONSTANTS
@@ -50,9 +33,16 @@ export const FORMULA_TYPES: readonly FormulaType[] = [
  * Error messages for the template engine
  */
 export const ERROR_MESSAGES = {
+    CALCULATED_COLUMN: (column: string) => `Column ${column} is calculated by Excel and cannot be used inside text`,
     FIELD_NOT_FOUND: (field: string) => `Field '${field}' not found in table`,
+    INVALID_FORMULA: (expression: string) => `Invalid formula: ${expression}`,
+    MISSING_TABLE_PATH: 'Missing array path in {{#table}}',
+    NOT_SERIALIZABLE: 'Value cannot be converted to text',
     NO_COLUMN_SPECIFIED: 'No column specified for formula',
     NO_TABLE_OR_PATH: 'No table or array path found for formula',
+    TEXT_COLUMN: (column: string) => `Column ${column} holds text`,
+    TABLE_INSIDE_TABLE: (path: string) => `Table '${path}' starts on the template row of another table`,
+    UNKNOWN_DIRECTIVE: (name: string) => `Unknown directive '${name}'`,
+    UNKNOWN_FILTER: (name: string) => `Unknown filter '${name}'`,
     UNKNOWN_FORMULA_TYPE: (type: string) => `Unknown formula type: ${type}`,
-    TEMPLATE_RENDER_FAILED: (msg: string) => `Failed to render template: ${msg}`,
 } as const;

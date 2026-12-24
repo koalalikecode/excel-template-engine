@@ -1,19 +1,25 @@
 {
   "name": "excel-template-engine",
-  "version": "0.1.2",
+  "version": "1.0.0",
   "description": "📊 A lightweight library for rendering Excel templates with dynamic data using mustache-like syntax.",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "require": "./dist/index.js",
-      "import": "./dist/index.mjs"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts",
@@ -21,6 +27,8 @@
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:office": "vitest run --config vitest.office.config.mts",
+    "test:package": "npm run build && node scripts/check-package.cjs",
     "prepublishOnly": "npm test && npm run build"
   },
   "keywords": [
@@ -48,17 +56,15 @@
   },
   "homepage": "https://github.com/koalalikecode/excel-template-engine",
   "engines": {
-    "node": ">=14.0.0"
+    "node": ">=16.0.0"
   },
   "devDependencies": {
-    "@types/lodash-es": "^4.17.12",
     "@types/node": "^25.1.0",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^4.0.18"
   },
   "dependencies": {
-    "exceljs": "^4.4.0",
-    "lodash-es": "^4.17.23"
+    "exceljs": "^4.4.0"
   }
 }
