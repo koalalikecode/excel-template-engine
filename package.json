@@ -1,6 +1,6 @@
 {
   "name": "excel-template-engine",
-  "version": "0.1.2",
+  "version": "1.0.0",
   "description": "📊 A lightweight library for rendering Excel templates with dynamic data using mustache-like syntax.",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
