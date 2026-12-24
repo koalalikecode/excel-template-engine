@@ -12,7 +12,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - uses: actions/checkout@v4
@@ -31,3 +31,45 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  # The published package supports older Node.js versions than the test tools do
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Load the package with Node.js 18
+        run: node scripts/check-package.cjs
+
+  office:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install LibreOffice
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-calc
+
+      - run: npm ci
+
+      - name: Check totals calculated by LibreOffice
+        run: npm run test:office
