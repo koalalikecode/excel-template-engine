@@ -190,6 +190,34 @@ describe('formulas already in the template', () => {
         expect([0, 1, 2].map((i) => evaluate(ws, `D${first + i}`))).toEqual([2, 4, 6]);
     });
 
+    it('a lone cell given to an aggregate covers the whole table', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('A4').value = 'Total';
+            s.getCell('C4').value = { formula: 'SUM(C2)' };
+            s.getCell('D4').value = { formula: 'C2*1' };
+        }, { items });
+        expect(evaluate(ws, `C${rowOf(ws, 'Total')}`)).toBe(450);
+        expect(evaluate(ws, `D${rowOf(ws, 'Total')}`)).toBe(100);
+    });
+
+    it('a relative reference to the anchor row means the row above the item', async () => {
+        const { ws } = await renderSheet((s) => {
+            s.getCell('D1').value = 1000;
+            putTable(s, 2, 'items', FIELDS);
+            s.getCell('D3').value = { formula: 'D2+C3' };
+        }, { items });
+        expect([2, 3, 4].map((r) => evaluate(ws, `D${r}`))).toEqual([1100, 1300, 1450]);
+    });
+
+    it('writes #REF! when there is no row above the first item', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('D2').value = { formula: 'D1+C2' };
+        }, { items });
+        expect([1, 2].map((r) => ws.getCell(`D${r}`).formula)).toEqual(['#REF!+C1', 'D1+C2']);
+    });
+
     it('drops the result cached in the template, which is stale once data is filled in', async () => {
         const { ws } = await renderSheet((s) => {
             putTable(s, 1, 'items', FIELDS);
@@ -201,6 +229,24 @@ describe('formulas already in the template', () => {
 });
 
 describe('table rows', () => {
+    it('accepts items that are null or not objects', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('D2').value = 'x';
+        }, { items: [null, 'text', 5, { name: 'ok' }] });
+        expect(columnValues(ws, 1)).toEqual(['ok']);
+        expect(columnValues(ws, 4)).toHaveLength(4);
+    });
+
+    it('reports a table placed on the template row of another one', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.getCell('E2').value = '{{#table b}}';
+        }, { items, b: items });
+        expect(columnValues(ws, 1)).toEqual(['A', 'B', 'C']);
+        expect(ws.getCell('E1').value).toBe("#ERROR: Table 'b' starts on the template row of another table");
+    });
+
     it('{{#formula}} over a nested array gives a number per row', async () => {
         const { ws } = await renderSheet((s) => {
             putTable(s, 1, 'orders', ['id']);
@@ -324,6 +370,17 @@ describe('merged cells', () => {
         expect(columnValues(ws, 2)).toEqual(['A', 'B', 'C']);
     });
 
+    it('a header label merged down to the anchor row does not cover the first item', async () => {
+        const { ws } = await renderSheet((s) => {
+            s.getCell('A1').value = 'Header';
+            s.mergeCells('A1:A3');
+            putTable(s, 3, 'items', FIELDS, 2);
+            s.getCell('A4').value = 'x';
+        }, { items });
+        expect(merges(ws)).toEqual(['A1:A2']);
+        expect(columnValues(ws, 1)).toEqual(['Header', 'Header', 'x', 'x', 'x']);
+    });
+
     it('a merge from the template row into the row below stays on the last item', async () => {
         const { ws } = await renderSheet((s) => {
             putTable(s, 1, 'items', FIELDS);
@@ -350,6 +407,26 @@ describe('sheet features around a table', () => {
         const cf = (ws as unknown as { conditionalFormattings: { ref: string; rules: { formulae: string[] }[] }[] })
             .conditionalFormattings.map((c) => [c.ref, c.rules[0].formulae[0]]);
         expect(cf).toEqual([['A2:C4', '$C2>120'], ['A7:A7', 'A7>1']]);
+    });
+
+    it('conditional formatting on whole columns and on several ranges is kept', async () => {
+        const rules = [{ type: 'expression' as const, priority: 1, formulae: ['$C2>1'], style: { font: { bold: true } } }];
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            s.addConditionalFormatting({ ref: 'C:C', rules: [{ ...rules[0], formulae: ['$C1>1'] }] });
+            s.addConditionalFormatting({ ref: 'A2:A2 C2:C2', rules });
+        }, { items });
+        const cf = (ws as unknown as { conditionalFormattings: { ref: string; rules: { formulae: string[] }[] }[] })
+            .conditionalFormattings.map((c) => [c.ref, c.rules[0].formulae[0]]);
+        expect(cf).toEqual([['C:C', '$C1>1'], ['A1:A3 C1:C3', '$C1>1']]);
+    });
+
+    it('a relative validation formula keeps pointing at its own row', async () => {
+        const { ws } = await renderSheet((s) => {
+            putTable(s, 1, 'items', FIELDS);
+            for (const r of [2, 3]) s.getCell(`D${r}`).dataValidation = { type: 'custom', formulae: ['C2>0'] };
+        }, { items });
+        expect([1, 2, 3, 4].map((r) => ws.getCell(`D${r}`).dataValidation?.formulae)).toEqual([['C1>0'], ['C2>0'], ['C3>0'], ['C4>0']]);
     });
 
     it('data validation is copied to every row and shifts below the table', async () => {
@@ -383,6 +460,18 @@ describe('sheet features around a table', () => {
         const table = (ws.getTable('T1') as unknown as { model: { tableRef: string; autoFilterRef: string; headerRow: boolean } }).model;
         expect(table).toMatchObject({ tableRef: 'A1:B4', autoFilterRef: 'A1:B4', headerRow: true });
         expect(columnValues(ws, 1)).toEqual(['n', 'A', 'B', 'C']);
+    });
+
+    it('an Excel table whose header holds a placeholder gets matching column names', async () => {
+        const { ws } = await renderSheet((s) => {
+            s.addTable({
+                name: 'T1', ref: 'A1', headerRow: true, columns: [{ name: '{{title}}' }, { name: 'q' }],
+                rows: [['{{#table items}}', ''], ['{{name}}', '{{qty}}']],
+            });
+        }, { items, title: 2026 });
+        const { columns } = (ws.getTable('T1') as unknown as { model: { columns: { name: string }[] } }).model;
+        expect(columns.map((c) => c.name)).toEqual(['2026', 'q']);
+        expect(ws.getCell('A1').value).toBe('2026');
     });
 
     it('named ranges grow and shift', async () => {
